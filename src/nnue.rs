@@ -1,20 +1,21 @@
 mod accumulator;
 
-pub use accumulator::threats::initialize;
-
 use std::sync::Arc;
 
 use crate::{
     board::{Board, BoardObserver},
     nnue::accumulator::{
         AccumulatorCache, PstAccumulator, ThreatAccumulator,
-        threats::{push_threats_on_change, push_threats_on_move, push_threats_on_mutate},
+        threats::{push_pawn_pairs, push_threats_on_change, push_threats_on_move, push_threats_on_mutate},
     },
     numa::NumaReplicable,
     types::{Color, MAX_PLY, Move, Piece, PieceType, Square},
 };
 
 mod forward {
+    mod output;
+    pub use output::propagate_l3;
+
     #[cfg(any(
         target_feature = "avx2",
         target_feature = "neon",
@@ -79,48 +80,45 @@ mod simd {
     pub use scalar::*;
 }
 
-const NETWORK_SCALE: i32 = 380;
+const NETWORK_SCALE: i32 = 400;
 
-const INPUT_BUCKETS: usize = 10;
+const INPUT_BUCKETS: usize = 16;
 const OUTPUT_BUCKETS: usize = 8;
 
-const L1_SIZE: usize = 768;
+const RELATION_ROWS: usize = 55160;
+
+const L1_SIZE: usize = 1024;
 const L2_SIZE: usize = 16;
 const L3_SIZE: usize = 32;
 
-const FT_QUANT: i32 = 255;
-const L1_QUANT: i32 = 64;
+const FT_QUANT: i32 = 1020;
+const L1_QUANT: i32 = 128;
 
 #[cfg(target_feature = "avx512f")]
-const FT_SHIFT: u32 = 9;
+type Shift = u32;
 #[cfg(not(target_feature = "avx512f"))]
-const FT_SHIFT: i32 = 9;
+type Shift = i32;
+
+const FT_SHIFT: Shift = 13;
+const THREAT_SHIFT: Shift = 2;
 
 const DEQUANT_MULTIPLIER: f32 = (1 << FT_SHIFT) as f32 / (FT_QUANT * FT_QUANT * L1_QUANT) as f32;
 
 #[rustfmt::skip]
 const INPUT_BUCKETS_LAYOUT: [u8; 64] = [
-    0, 1, 2, 3, 3, 2, 1, 0,
-    4, 5, 6, 7, 7, 6, 5, 4,
-    8, 8, 8, 8, 8, 8, 8, 8,
-    9, 9, 9, 9, 9, 9, 9, 9,
-    9, 9, 9, 9, 9, 9, 9, 9,
-    9, 9, 9, 9, 9, 9, 9, 9,
-    9, 9, 9, 9, 9, 9, 9, 9,
-    9, 9, 9, 9, 9, 9, 9, 9,
+     0,  1,  2,  3,  3,  2,  1,  0,
+     4,  5,  6,  7,  7,  6,  5,  4,
+     8,  9, 10, 11, 11, 10,  9,  8,
+    12, 13, 14, 15, 15, 14, 13, 12,
+    12, 13, 14, 15, 15, 14, 13, 12,
+    12, 13, 14, 15, 15, 14, 13, 12,
+    12, 13, 14, 15, 15, 14, 13, 12,
+    12, 13, 14, 15, 15, 14, 13, 12,
 ];
 
-#[rustfmt::skip]
-pub const OUTPUT_BUCKETS_LAYOUT: [usize; 33] = [
-    0, 0, 0, 0, 0, 0, 0, 0, 0,
-    1, 1, 1, 1,
-    2, 2, 2, 2,
-    3, 3, 3,
-    4, 4, 4,
-    5, 5, 5,
-    6, 6, 6,
-    7, 7, 7, 7,
-];
+pub fn output_bucket(board: &Board) -> usize {
+    (board.occupancies().popcount() - 2) / 4
+}
 
 #[repr(align(16))]
 #[derive(Clone, Copy)]
@@ -284,7 +282,7 @@ impl Network {
     }
 
     fn output_transformer(&self, board: &Board) -> i32 {
-        let bucket = OUTPUT_BUCKETS_LAYOUT[board.occupancies().popcount()];
+        let bucket = output_bucket(board);
         let parameters = self.parameters.as_ref();
 
         unsafe {
@@ -294,7 +292,7 @@ impl Network {
 
             let l1_out = forward::propagate_l1(&ft_out, &nnz_indexes[..nnz_count], bucket, parameters);
             let l2_out = forward::propagate_l2(&l1_out, bucket, parameters);
-            let l3_out = forward::propagate_l3(&l2_out, bucket, parameters);
+            let l3_out = forward::propagate_l3(&l2_out, &l1_out, bucket, parameters);
 
             (l3_out * NETWORK_SCALE as f32) as i32
         }
@@ -312,7 +310,7 @@ impl Network {
             let (nnz_indexes, nnz_count) = forward::find_nnz(&ft_out, &self.nnz_table);
             let l1_out = forward::propagate_l1(&ft_out, &nnz_indexes[..nnz_count], bucket, parameters);
             let l2_out = forward::propagate_l2(&l1_out, bucket, parameters);
-            let l3_out = forward::propagate_l3(&l2_out, bucket, parameters);
+            let l3_out = forward::propagate_l3(&l2_out, &l1_out, bucket, parameters);
             (l3_out * NETWORK_SCALE as f32) as i32
         }
     }
@@ -341,32 +339,60 @@ impl Network {
 
 impl BoardObserver for Network {
     fn on_piece_move(&mut self, board: &Board, piece: Piece, from: Square, to: Square) {
-        push_threats_on_move(&mut self.threat_stack[self.index], board, piece, from, to);
+        let accum = &mut self.threat_stack[self.index];
+        push_threats_on_move(accum, board, piece, from, to);
+
+        let pawns = board.pieces(PieceType::Pawn) & !to.to_bb();
+        push_pawn_pairs(accum, board, pawns, piece, from, false);
+        push_pawn_pairs(accum, board, pawns, piece, to, true);
     }
 
     fn on_piece_mutate(&mut self, board: &Board, old_piece: Piece, new_piece: Piece, square: Square) {
-        push_threats_on_mutate(&mut self.threat_stack[self.index], board, old_piece, new_piece, square);
+        let accum = &mut self.threat_stack[self.index];
+        push_threats_on_mutate(accum, board, old_piece, new_piece, square);
+
+        let pawns = board.pieces(PieceType::Pawn);
+        push_pawn_pairs(accum, board, pawns, old_piece, square, false);
+        push_pawn_pairs(accum, board, pawns, new_piece, square, true);
     }
 
     fn on_piece_change(&mut self, board: &Board, piece: Piece, square: Square, add: bool) {
-        push_threats_on_change(&mut self.threat_stack[self.index], board, piece, square, add);
+        let accum = &mut self.threat_stack[self.index];
+        push_threats_on_change(accum, board, piece, square, add);
+        push_pawn_pairs(accum, board, board.pieces(PieceType::Pawn), piece, square, add);
     }
 }
 
-#[repr(C)]
+#[repr(C, align(4096))]
 pub struct Parameters {
-    ft_threat_weights: Aligned<[[i8; L1_SIZE]; 66864]>,
+    ft_relation_weights: Aligned<[[i8; L1_SIZE]; RELATION_ROWS]>,
+    relation_lookup: Aligned<[[[[u16; 64]; 12]; 64]; 12]>,
     ft_piece_weights: Aligned<[[i16; L1_SIZE]; INPUT_BUCKETS * 768]>,
     ft_biases: Aligned<[i16; L1_SIZE]>,
     l1_weights: Aligned<[[i8; L2_SIZE * L1_SIZE]; OUTPUT_BUCKETS]>,
     l1_biases: Aligned<[[f32; L2_SIZE]; OUTPUT_BUCKETS]>,
-    l2_weights: Aligned<[[[f32; L3_SIZE]; L2_SIZE]; OUTPUT_BUCKETS]>,
+    l2_weights: Aligned<[[[f32; L3_SIZE]; 2 * L2_SIZE]; OUTPUT_BUCKETS]>,
     l2_biases: Aligned<[[f32; L3_SIZE]; OUTPUT_BUCKETS]>,
-    l3_weights: Aligned<[[f32; L3_SIZE]; OUTPUT_BUCKETS]>,
+    l3_weights: Aligned<[[f32; L3_SIZE + 2 * L2_SIZE]; OUTPUT_BUCKETS]>,
     l3_biases: Aligned<[f32; OUTPUT_BUCKETS]>,
 }
 
 impl Parameters {
+    /// Row of a threat or pawn pair for White on an unmirrored board, `None` if it is not a network input
+    /// or listed in the opposite direction.
+    fn relation_row(&self, piece: Piece, from: Square, related: Piece, to: Square) -> Option<usize> {
+        let row = unsafe {
+            *self
+                .relation_lookup
+                .get_unchecked(piece as usize)
+                .get_unchecked(from as usize)
+                .get_unchecked(related as usize)
+                .get_unchecked(to as usize)
+        };
+
+        (row != u16::MAX).then_some(row as usize)
+    }
+
     fn embedded() -> &'static Self {
         static EMBEDDED: Parameters = unsafe { std::mem::transmute(*include_bytes!(env!("MODEL"))) };
         &EMBEDDED

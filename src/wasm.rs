@@ -24,7 +24,6 @@ impl Engine {
     #[wasm_bindgen(constructor)]
     pub fn new() -> Self {
         crate::lookup::initialize();
-        crate::nnue::initialize();
 
         let shared = Arc::new(SharedContext::default());
         let threads = ThreadPool::new(shared.clone());

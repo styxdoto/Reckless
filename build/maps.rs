@@ -32,11 +32,28 @@ pub fn generate_pawn_map() -> [[u64; 64]; 2] {
     ]
 }
 
+/// Maps each pawn square to the other pawn squares at most one file apart.
+pub fn generate_pawn_pair_map() -> [u64; 64] {
+    let pawn_squares = 8..56;
+
+    generate_map(|square| {
+        pawn_squares
+            .clone()
+            .filter(|&other| pawn_squares.contains(&square) && other != square)
+            .filter(|&other| (other % 8).abs_diff(square % 8) <= 1)
+            .fold(0, |map, other| map | 1 << other)
+    })
+}
+
 pub fn generate_diagonal_tables() -> [[u64; 64]; 2] {
     [
         generate_map(|square| sliding_attacks(square, 0, &[9, -9])),
         generate_map(|square| sliding_attacks(square, 0, &[7, -7])),
     ]
+}
+
+pub fn generate_slider_map(directions: &[i8]) -> [u64; 64] {
+    generate_map(|square| sliding_attacks(square, 0, directions))
 }
 
 pub fn generate_rook_map() -> Vec<u64> {

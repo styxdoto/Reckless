@@ -375,7 +375,7 @@ fn eval(td: &mut ThreadData, board: &Board) {
         println!("+-------+-------+-------+-------+-------+-------+-------+-------+");
     }
 
-    let used_bucket = crate::nnue::OUTPUT_BUCKETS_LAYOUT[board.occupancies().popcount()];
+    let used_bucket = crate::nnue::output_bucket(board);
 
     println!("\nNNUE output buckets (White's POV):");
     println!("+-------------+------------+");

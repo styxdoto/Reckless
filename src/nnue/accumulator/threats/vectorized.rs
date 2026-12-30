@@ -55,8 +55,8 @@ const RAY_ATTACKS_MASK: [u64; 12] = [
     0x00_FE_00_FE_00_FE_00_FE, // BlackRook
     0xFE_FE_FE_FE_FE_FE_FE_FE, // WhiteQueen
     0xFE_FE_FE_FE_FE_FE_FE_FE, // BlackQueen
-    0x02_02_02_02_02_02_02_02, // WhiteKing
-    0x02_02_02_02_02_02_02_02, // BlackKing
+    0,                         // WhiteKing
+    0,                         // BlackKing
 ];
 
 const PIECE_TO_BIT_TABLE: [u8; 16] = [
@@ -70,22 +70,41 @@ const PIECE_TO_BIT_TABLE: [u8; 16] = [
     0, 0, 0, 0,
 ];
 
+/// Pieces whose attack by a given piece is a network input, as bits of `PIECE_TO_BIT_TABLE`.
+const VICTIMS_MASK: [u8; 12] = [
+    0b00010100, 0b00010100, // Pawn
+    0b00111111, 0b00111111, // Knight
+    0b00011111, 0b00011111, // Bishop
+    0b00011111, 0b00011111, // Rook
+    0b00111111, 0b00111111, // Queen
+    0, 0, // King
+];
+
+/// Pieces whose attack on a given piece is a network input, as bits of `PIECE_TO_BIT_TABLE`.
+const ATTACKERS_MASK: [u8; 12] = [
+    0b00111100, 0b00111100, // Pawn
+    0b00111111, 0b00111111, // Knight
+    0b00111100, 0b00111100, // Bishop
+    0b00111111, 0b00111111, // Rook
+    0b00100100, 0b00100100, // Queen
+    0, 0, // King
+];
+
 const RAY_ATTACKERS_MASK: [u8; 64] = {
     let horse = 0b00000100; // knight
     let orth = 0b00110000; // rook and queen
     let diag = 0b00101000; // bishop and queen
-    let ortho_near = 0b01110000; // king, rook and queen
-    let wpawn_near = 0b01101001; // wp, king, bishop, queen
-    let bpawn_near = 0b01101010; // bp, king, bishop, queen
+    let wpawn_near = 0b00101001; // wp, bishop, queen
+    let bpawn_near = 0b00101010; // bp, bishop, queen
 
     [
-        horse, ortho_near, orth, orth, orth, orth, orth, orth, // N
+        horse, orth, orth, orth, orth, orth, orth, orth, // N
         horse, bpawn_near, diag, diag, diag, diag, diag, diag, // NE
-        horse, ortho_near, orth, orth, orth, orth, orth, orth, // E
+        horse, orth, orth, orth, orth, orth, orth, orth, // E
         horse, wpawn_near, diag, diag, diag, diag, diag, diag, // SE
-        horse, ortho_near, orth, orth, orth, orth, orth, orth, // S
+        horse, orth, orth, orth, orth, orth, orth, orth, // S
         horse, wpawn_near, diag, diag, diag, diag, diag, diag, // SW
-        horse, ortho_near, orth, orth, orth, orth, orth, orth, // W
+        horse, orth, orth, orth, orth, orth, orth, orth, // W
         horse, bpawn_near, diag, diag, diag, diag, diag, diag, // NW
     ]
 };
@@ -116,8 +135,8 @@ pub fn push_threats_on_change(accum: &mut ThreatAccumulator, board: &Board, piec
     let (pboard, rays) = board_to_rays(perm, valid, board);
 
     let closest = closest_on_rays(rays);
-    let attacked = attacking_along_rays(piece, closest);
-    let attackers = attackers_along_rays(rays) & closest;
+    let attacked = attacking_along_rays(piece, rays) & closest;
+    let attackers = attackers_along_rays(piece, rays) & closest;
     let sliders = sliders_along_rays(rays) & closest;
 
     splat_threats(accum, pboard, perm, attacked, attackers, piece, square, add);
@@ -140,10 +159,10 @@ pub fn push_threats_on_move(accum: &mut ThreatAccumulator, board: &Board, piece:
 
     let src_closest = closest_on_rays(src_rays);
     let dst_closest = closest_on_rays(dst_rays);
-    let src_attacked = attacking_along_rays(piece, src_closest);
-    let dst_attacked = attacking_along_rays(piece, dst_closest);
-    let src_attackers = attackers_along_rays(src_rays) & src_closest;
-    let dst_attackers = attackers_along_rays(dst_rays) & dst_closest;
+    let src_attacked = attacking_along_rays(piece, src_rays) & src_closest;
+    let dst_attacked = attacking_along_rays(piece, dst_rays) & dst_closest;
+    let src_attackers = attackers_along_rays(piece, src_rays) & src_closest;
+    let dst_attackers = attackers_along_rays(piece, dst_rays) & dst_closest;
     let src_sliders = sliders_along_rays(src_rays) & src_closest;
     let dst_sliders = sliders_along_rays(dst_rays) & dst_closest;
 
@@ -182,10 +201,11 @@ pub fn push_threats_on_mutate(
     let (pboard, rays) = board_to_rays(perm, valid, board);
 
     let closest = closest_on_rays(rays);
-    let old_attacked = attacking_along_rays(old_piece, closest);
-    let new_attacked = attacking_along_rays(new_piece, closest);
-    let attackers = attackers_along_rays(rays) & closest;
+    let old_attacked = attacking_along_rays(old_piece, rays) & closest;
+    let new_attacked = attacking_along_rays(new_piece, rays) & closest;
+    let old_attackers = attackers_along_rays(old_piece, rays) & closest;
+    let new_attackers = attackers_along_rays(new_piece, rays) & closest;
 
-    splat_threats(accum, pboard, perm, old_attacked, attackers, old_piece, square, false);
-    splat_threats(accum, pboard, perm, new_attacked, attackers, new_piece, square, true);
+    splat_threats(accum, pboard, perm, old_attacked, old_attackers, old_piece, square, false);
+    splat_threats(accum, pboard, perm, new_attacked, new_attackers, new_piece, square, true);
 }

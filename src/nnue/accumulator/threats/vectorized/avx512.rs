@@ -1,6 +1,9 @@
 use std::arch::x86_64::*;
 
-use super::{PIECE_TO_BIT_TABLE, RAY_ATTACKERS_MASK, RAY_ATTACKS_MASK, RAY_PERMUTATIONS, RAY_SLIDERS_MASK};
+use super::{
+    ATTACKERS_MASK, PIECE_TO_BIT_TABLE, RAY_ATTACKERS_MASK, RAY_ATTACKS_MASK, RAY_PERMUTATIONS, RAY_SLIDERS_MASK,
+    VICTIMS_MASK,
+};
 use crate::{
     nnue::accumulator::ThreatAccumulator,
     types::{Piece, Square},
@@ -39,15 +42,15 @@ pub fn board_to_rays(perm: __m512i, valid: u64, board: __m512i) -> (__m512i, __m
     }
 }
 
-pub fn attackers_along_rays(rays: __m512i) -> u64 {
+pub fn attackers_along_rays(piece: Piece, rays: __m512i) -> u64 {
     unsafe {
         let mask = _mm512_loadu_si512(RAY_ATTACKERS_MASK.as_ptr().cast());
-        _mm512_test_epi8_mask(rays, mask)
+        _mm512_test_epi8_mask(rays, _mm512_and_si512(mask, _mm512_set1_epi8(ATTACKERS_MASK[piece] as i8)))
     }
 }
 
-pub fn attacking_along_rays(piece: Piece, occupied: u64) -> u64 {
-    RAY_ATTACKS_MASK[piece as usize] & occupied
+pub fn attacking_along_rays(piece: Piece, rays: __m512i) -> u64 {
+    unsafe { RAY_ATTACKS_MASK[piece] & _mm512_test_epi8_mask(rays, _mm512_set1_epi8(VICTIMS_MASK[piece] as i8)) }
 }
 
 pub fn sliders_along_rays(rays: __m512i) -> u64 {

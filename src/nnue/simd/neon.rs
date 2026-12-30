@@ -55,12 +55,20 @@ pub unsafe fn splat_i32(a: i32) -> int32x4_t {
     vdupq_n_s32(a)
 }
 
+pub unsafe fn add_i32(a: int32x4_t, b: int32x4_t) -> int32x4_t {
+    vaddq_s32(a, b)
+}
+
 pub unsafe fn zero_f32() -> float32x4_t {
     vdupq_n_f32(0.0)
 }
 
 pub unsafe fn splat_f32(a: f32) -> float32x4_t {
     vdupq_n_f32(a)
+}
+
+pub unsafe fn mul_f32(a: float32x4_t, b: float32x4_t) -> float32x4_t {
+    vmulq_f32(a, b)
 }
 
 pub unsafe fn mul_add_f32(a: float32x4_t, b: float32x4_t, c: float32x4_t) -> float32x4_t {
@@ -105,24 +113,6 @@ pub unsafe fn dpbusd(mut i32s: int32x4_t, u8s: int32x4_t, i8s: int8x16_t) -> int
 #[cfg(not(target_feature = "dotprod"))]
 pub unsafe fn dpbusd(i32s: int32x4_t, u8s: int32x4_t, i8s: int8x16_t) -> int32x4_t {
     vaddq_s32(i32s, dot_bytes(u8s, i8s))
-}
-
-pub unsafe fn double_dpbusd(
-    i32s: int32x4_t, u8s1: int32x4_t, i8s1: int8x16_t, u8s2: int32x4_t, i8s2: int8x16_t,
-) -> int32x4_t {
-    dpbusd(dpbusd(i32s, u8s1, i8s1), u8s2, i8s2)
-}
-
-pub unsafe fn horizontal_sum(x: [float32x4_t; 4]) -> f32 {
-    // The reduction order is important to prevent rounding differences
-    // with the AVX2/512 implementations
-    let sum02 = vaddq_f32(x[0], x[2]);
-    let sum13 = vaddq_f32(x[1], x[3]);
-    let sum = vaddq_f32(sum02, sum13);
-
-    let pair = vadd_f32(vget_low_f32(sum), vget_high_f32(sum));
-
-    vget_lane_f32::<0>(pair) + vget_lane_f32::<1>(pair)
 }
 
 pub unsafe fn nnz_bitmask(x: int32x4_t) -> u16 {

@@ -1,6 +1,9 @@
 use std::arch::x86_64::*;
 
-use super::{PIECE_TO_BIT_TABLE, RAY_ATTACKERS_MASK, RAY_ATTACKS_MASK, RAY_PERMUTATIONS, RAY_SLIDERS_MASK};
+use super::{
+    ATTACKERS_MASK, PIECE_TO_BIT_TABLE, RAY_ATTACKERS_MASK, RAY_ATTACKS_MASK, RAY_PERMUTATIONS, RAY_SLIDERS_MASK,
+    VICTIMS_MASK,
+};
 use crate::{
     nnue::accumulator::threats::{ThreatAccumulator, ThreatDelta},
     types::{Piece, Square},
@@ -12,6 +15,13 @@ unsafe fn loadu(ptr: *const __m256i) -> [__m256i; 2] {
 
 unsafe fn to_u64(vector: [__m256i; 2]) -> u64 {
     _mm256_movemask_epi8(vector[0]) as u32 as u64 | ((_mm256_movemask_epi8(vector[1]) as u64) << 32)
+}
+
+unsafe fn intersects(rays: [__m256i; 2], mask: [__m256i; 2]) -> u64 {
+    !to_u64([
+        _mm256_cmpeq_epi8(_mm256_and_si256(rays[0], mask[0]), _mm256_setzero_si256()),
+        _mm256_cmpeq_epi8(_mm256_and_si256(rays[1], mask[1]), _mm256_setzero_si256()),
+    ])
 }
 
 pub fn ray_permutation(focus: Square) -> ([__m256i; 2], [__m256i; 2]) {
@@ -90,28 +100,20 @@ pub fn board_to_rays(perm: [__m256i; 2], invalid: [__m256i; 2], board: [__m256i;
     }
 }
 
-pub fn attackers_along_rays(rays: [__m256i; 2]) -> u64 {
+pub fn attackers_along_rays(piece: Piece, rays: [__m256i; 2]) -> u64 {
     unsafe {
         let mask = loadu(RAY_ATTACKERS_MASK.as_ptr().cast());
-        !to_u64([
-            _mm256_cmpeq_epi8(_mm256_and_si256(rays[0], mask[0]), _mm256_setzero_si256()),
-            _mm256_cmpeq_epi8(_mm256_and_si256(rays[1], mask[1]), _mm256_setzero_si256()),
-        ])
+        let pieces = _mm256_set1_epi8(ATTACKERS_MASK[piece] as i8);
+        intersects(rays, [_mm256_and_si256(mask[0], pieces), _mm256_and_si256(mask[1], pieces)])
     }
 }
 
-pub fn attacking_along_rays(piece: Piece, occupied: u64) -> u64 {
-    unsafe { *RAY_ATTACKS_MASK.get_unchecked(piece as usize) & occupied }
+pub fn attacking_along_rays(piece: Piece, rays: [__m256i; 2]) -> u64 {
+    unsafe { RAY_ATTACKS_MASK[piece] & intersects(rays, [_mm256_set1_epi8(VICTIMS_MASK[piece] as i8); 2]) }
 }
 
 pub fn sliders_along_rays(rays: [__m256i; 2]) -> u64 {
-    unsafe {
-        let mask = loadu(RAY_SLIDERS_MASK.as_ptr().cast());
-        !to_u64([
-            _mm256_cmpeq_epi8(_mm256_and_si256(rays[0], mask[0]), _mm256_setzero_si256()),
-            _mm256_cmpeq_epi8(_mm256_and_si256(rays[1], mask[1]), _mm256_setzero_si256()),
-        ]) & 0xFEFEFEFEFEFEFEFE
-    }
+    unsafe { intersects(rays, loadu(RAY_SLIDERS_MASK.as_ptr().cast())) & 0xFEFEFEFEFEFEFEFE }
 }
 
 #[allow(clippy::too_many_arguments)]

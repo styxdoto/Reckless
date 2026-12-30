@@ -86,6 +86,10 @@ pub fn pawn_attacks(square: Square, color: Color) -> Bitboard {
     unsafe { Bitboard(*PAWN_MAP.get_unchecked(color as usize).get_unchecked(square as usize)) }
 }
 
+pub fn pawn_pairs(square: Square) -> Bitboard {
+    unsafe { Bitboard(*PAWN_PAIR_MAP.get_unchecked(square as usize)) }
+}
+
 pub fn king_attacks(square: Square) -> Bitboard {
     unsafe { Bitboard(*KING_MAP.get_unchecked(square as usize)) }
 }

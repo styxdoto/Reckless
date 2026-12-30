@@ -9,12 +9,13 @@ use std::{
 mod attacks;
 mod magics;
 mod maps;
+mod network;
+mod relations;
 
-const BASE_URL: &str = "https://github.com/codedeliveryservice/RecklessNetworks/releases/download/networks";
-const NETWORK_NAME: &str = "v60-7f587dfb.nnue";
+const NETWORK_NAME: &str = "wolverine-8fdacb66.nnue";
 
 fn main() {
-    generate_model_env();
+    generate_model();
     generate_attack_maps();
     generate_compiler_info();
     generate_engine_version();
@@ -24,14 +25,9 @@ fn main() {
         generate_syzygy_binding();
     }
 
-    if !Path::new("networks").join(NETWORK_NAME).exists() && env::var("EVALFILE").is_err() {
-        download_network();
-    }
-
     println!("cargo:rerun-if-env-changed=EVALFILE");
     println!("cargo:rerun-if-changed=.git/HEAD");
     println!("cargo:rerun-if-changed=.git/logs/HEAD");
-    println!("cargo:rerun-if-changed=networks/{NETWORK_NAME}");
 }
 
 #[cfg(feature = "syzygy")]
@@ -55,14 +51,22 @@ fn generate_syzygy_binding() {
         .unwrap();
 }
 
-fn generate_model_env() {
+fn generate_model() {
     let mut path = env::var("EVALFILE").map(PathBuf::from).unwrap_or_else(|_| Path::new("networks").join(NETWORK_NAME));
 
     if path.is_relative() {
         path = Path::new(env!("CARGO_MANIFEST_DIR")).join(path);
     }
 
-    println!("cargo:rustc-env=MODEL={}", path.display());
+    let network = std::fs::read(&path).unwrap_or_else(|error| {
+        panic!("Failed to read the network {}: {error}. Place it there or set EVALFILE to its path.", path.display())
+    });
+
+    let model = Path::new(&env::var("OUT_DIR").unwrap()).join("model.nnue");
+    std::fs::write(&model, network::pack(&network)).unwrap();
+
+    println!("cargo:rustc-env=MODEL={}", model.display());
+    println!("cargo:rerun-if-changed={}", path.display());
 }
 
 fn generate_attack_maps() {
@@ -85,6 +89,7 @@ fn write(mut buf: BufWriter<File>) -> Result<(), std::io::Error> {
     write_map!("KNIGHT_MAP", "u64", maps::generate_knight_map());
 
     write_map!("PAWN_MAP", "[u64; 64]", maps::generate_pawn_map());
+    write_map!("PAWN_PAIR_MAP", "u64", maps::generate_pawn_pair_map());
 
     write_map!("RAYPASS", "[u64; 64]", maps::generate_rays_map());
     write_map!("BETWEEN", "[u64; 64]", maps::generate_between_map());
@@ -96,21 +101,6 @@ fn write(mut buf: BufWriter<File>) -> Result<(), std::io::Error> {
     write_map!("BISHOP_MAGICS", "MagicEntry", magics::BISHOP_MAGICS);
 
     writeln!(buf, "struct MagicEntry {{ pub mask: u64, pub magic: u64, pub shift: u32, pub offset: u32 }}")
-}
-
-fn download_network() {
-    let response = Command::new("curl")
-        .arg("-sfL")
-        .arg(format!("{BASE_URL}/{NETWORK_NAME}"))
-        .output()
-        .expect("Failed to execute `curl` to download network");
-
-    if response.status.success() {
-        std::fs::create_dir_all("networks").unwrap();
-        std::fs::write(format!("networks/{NETWORK_NAME}"), response.stdout).unwrap();
-    } else {
-        panic!("Failed to download the network");
-    }
 }
 
 fn generate_compiler_info() {

@@ -1,6 +1,7 @@
 use crate::{
     nnue::{
         Aligned, DEQUANT_MULTIPLIER, FT_QUANT, FT_SHIFT, L1_SIZE, L2_SIZE, L3_SIZE, Parameters, SparseEntry,
+        THREAT_SHIFT,
         accumulator::{PstAccumulator, ThreatAccumulator},
         simd,
     },
@@ -17,24 +18,18 @@ pub unsafe fn activate_ft(pst: &PstAccumulator, threat: &ThreatAccumulator, stm:
         let pst_input = &pst.values[stm as usize ^ flip];
         let threat_input = &threat.values[stm as usize ^ flip];
 
+        let sum = |i: usize| {
+            let pst = *pst_input.as_ptr().add(i).cast();
+            let threat = *threat_input.as_ptr().add(i).cast();
+            simd::add_i16(pst, simd::shift_left_i16::<THREAT_SHIFT>(threat))
+        };
+
         for i in (0..L1_SIZE / 2).step_by(2 * simd::I16_LANES) {
-            let pst_lhs1 = *pst_input.as_ptr().add(i).cast();
-            let pst_lhs2 = *pst_input.as_ptr().add(i + simd::I16_LANES).cast();
+            let lhs1_clipped = simd::clamp_i16(sum(i), zero, one);
+            let lhs2_clipped = simd::clamp_i16(sum(i + simd::I16_LANES), zero, one);
 
-            let pst_rhs1 = *pst_input.as_ptr().add(i + L1_SIZE / 2).cast();
-            let pst_rhs2 = *pst_input.as_ptr().add(i + L1_SIZE / 2 + simd::I16_LANES).cast();
-
-            let threat_lhs1 = *threat_input.as_ptr().add(i).cast();
-            let threat_lhs2 = *threat_input.as_ptr().add(i + simd::I16_LANES).cast();
-
-            let threat_rhs1 = *threat_input.as_ptr().add(i + L1_SIZE / 2).cast();
-            let threat_rhs2 = *threat_input.as_ptr().add(i + L1_SIZE / 2 + simd::I16_LANES).cast();
-
-            let lhs1_clipped = simd::clamp_i16(simd::add_i16(pst_lhs1, threat_lhs1), zero, one);
-            let lhs2_clipped = simd::clamp_i16(simd::add_i16(pst_lhs2, threat_lhs2), zero, one);
-
-            let rhs1_clipped = simd::min_i16(simd::add_i16(pst_rhs1, threat_rhs1), one);
-            let rhs2_clipped = simd::min_i16(simd::add_i16(pst_rhs2, threat_rhs2), one);
+            let rhs1_clipped = simd::min_i16(sum(i + L1_SIZE / 2), one);
+            let rhs2_clipped = simd::min_i16(sum(i + L1_SIZE / 2 + simd::I16_LANES), one);
 
             let shifted1 = simd::shift_left_i16::<{ 16 - FT_SHIFT - simd::MUL_HI_SHIFT }>(lhs1_clipped);
             let shifted2 = simd::shift_left_i16::<{ 16 - FT_SHIFT - simd::MUL_HI_SHIFT }>(lhs2_clipped);
@@ -54,15 +49,13 @@ pub unsafe fn activate_ft(pst: &PstAccumulator, threat: &ThreatAccumulator, stm:
 
 pub unsafe fn propagate_l1(
     ft_out: &Aligned<[u8; L1_SIZE]>, nnz: &[u16], bucket: usize, parameters: &Parameters,
-) -> Aligned<[f32; L2_SIZE]> {
+) -> Aligned<[f32; 2 * L2_SIZE]> {
     const CHUNKS: usize = 4;
     const L2_LANES: usize = L2_SIZE / simd::F32_LANES;
 
     let mut pre_activations = Aligned::new([simd::zeroed(); L2_LANES]);
-    let packed = std::slice::from_raw_parts(ft_out.as_ptr().cast::<i32>(), L1_SIZE / CHUNKS);
-
-    #[cfg(target_feature = "avx512vnni")]
     let mut pre_b = Aligned::new([simd::zeroed(); L2_LANES]);
+    let packed = std::slice::from_raw_parts(ft_out.as_ptr().cast::<i32>(), L1_SIZE / CHUNKS);
 
     let (pairs, remainder) = nnz.as_chunks::<2>();
 
@@ -82,20 +75,11 @@ pub unsafe fn propagate_l1(
 
             let lane = j / simd::F32_LANES;
 
-            #[cfg(target_feature = "avx512vnni")]
-            {
-                pre_activations[lane] = simd::dpbusd(pre_activations[lane], input1, weights1);
-                pre_b[lane] = simd::dpbusd(pre_b[lane], input2, weights2);
-            }
-
-            #[cfg(not(target_feature = "avx512vnni"))]
-            {
-                pre_activations[lane] = simd::double_dpbusd(pre_activations[lane], input1, weights1, input2, weights2);
-            }
+            pre_activations[lane] = simd::dpbusd(pre_activations[lane], input1, weights1);
+            pre_b[lane] = simd::dpbusd(pre_b[lane], input2, weights2);
         }
     }
 
-    #[cfg(target_feature = "avx512vnni")]
     for lane in 0..L2_LANES {
         pre_activations[lane] = simd::add_i32(pre_activations[lane], pre_b[lane]);
     }
@@ -112,7 +96,7 @@ pub unsafe fn propagate_l1(
         }
     }
 
-    let mut output = Aligned::new([0.0; L2_SIZE]);
+    let mut output = Aligned::new([0.0; 2 * L2_SIZE]);
 
     let zero = simd::zero_f32();
     let one = simd::splat_f32(1.0);
@@ -121,18 +105,20 @@ pub unsafe fn propagate_l1(
     for i in (0..L2_SIZE).step_by(simd::F32_LANES) {
         let biases = *parameters.l1_biases[bucket].as_ptr().add(i).cast();
         let vector = simd::mul_add_f32(simd::convert_to_f32(pre_activations[i / simd::F32_LANES]), dequant, biases);
+
         *output.as_mut_ptr().add(i).cast() = simd::clamp_f32(vector, zero, one);
+        *output.as_mut_ptr().add(i + L2_SIZE).cast() = simd::clamp_f32(simd::mul_f32(vector, vector), zero, one);
     }
 
     output
 }
 
 pub unsafe fn propagate_l2(
-    l1_out: &Aligned<[f32; L2_SIZE]>, bucket: usize, parameters: &Parameters,
+    l1_out: &Aligned<[f32; 2 * L2_SIZE]>, bucket: usize, parameters: &Parameters,
 ) -> Aligned<[f32; L3_SIZE]> {
     let mut output = Aligned::new(parameters.l2_biases[bucket]);
 
-    for i in 0..L2_SIZE {
+    for i in 0..2 * L2_SIZE {
         let input = simd::splat_f32(l1_out[i]);
         let weights = parameters.l2_weights[bucket][i].as_ptr();
 
@@ -152,26 +138,6 @@ pub unsafe fn propagate_l2(
     }
 
     output
-}
-
-pub unsafe fn propagate_l3(l2_out: &Aligned<[f32; L3_SIZE]>, bucket: usize, parameters: &Parameters) -> f32 {
-    const LANES: usize = 16 / simd::F32_LANES;
-
-    let input = l2_out.as_ptr();
-    let weights = parameters.l3_weights[bucket].as_ptr();
-
-    let mut output = [simd::zero_f32(); LANES];
-
-    for (lane, result) in output.iter_mut().enumerate() {
-        for i in (0..L3_SIZE).step_by(LANES * simd::F32_LANES) {
-            let a = *weights.add(i + lane * simd::F32_LANES).cast();
-            let b = *input.add(i + lane * simd::F32_LANES).cast();
-
-            *result = simd::mul_add_f32(a, b, *result);
-        }
-    }
-
-    simd::horizontal_sum(output) + parameters.l3_biases[bucket]
 }
 
 #[cfg(all(not(target_arch = "wasm32"), not(target_feature = "neon"), not(target_feature = "avx512vbmi2")))]
